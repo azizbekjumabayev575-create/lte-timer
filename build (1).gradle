@@ -1,0 +1,162 @@
+package com.ltetimer.app
+
+import android.app.*
+import android.content.Intent
+import android.os.*
+import android.provider.Settings
+import androidx.core.app.NotificationCompat
+
+class TimerService : Service() {
+
+    companion object {
+        const val CHANNEL_ID = "lte_timer_channel"
+        const val NOTIFICATION_ID = 1
+        const val ACTION_STOP = "com.ltetimer.STOP_TIMER"
+    }
+
+    private var countDownTimer: CountDownTimer? = null
+    private var totalMillis: Long = 0
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopTimerAndRestore()
+            return START_NOT_STICKY
+        }
+
+        val minutes = intent?.getIntExtra("minutes", 30) ?: 30
+        totalMillis = minutes * 60 * 1000L
+
+        startForeground(NOTIFICATION_ID, buildNotification("$minutes daqiqa qoldi", totalMillis))
+
+        countDownTimer?.cancel()
+        countDownTimer = object : CountDownTimer(totalMillis, 1000) {
+            override fun onTick(millisUntilFinished: Long) {
+                val remainingSeconds = millisUntilFinished / 1000
+                val notifText = formatTime(remainingSeconds) + " qoldi"
+                updateNotification(notifText, millisUntilFinished)
+
+                // Broadcast tick to UI
+                val tickIntent = Intent(MainActivity.ACTION_TIMER_TICK).apply {
+                    putExtra(MainActivity.EXTRA_REMAINING, remainingSeconds)
+                    setPackage(packageName)
+                }
+                sendBroadcast(tickIntent)
+            }
+
+            override fun onFinish() {
+                restoreNetworkAndNotify()
+            }
+        }.start()
+
+        return START_STICKY
+    }
+
+    private fun stopTimerAndRestore() {
+        countDownTimer?.cancel()
+        restoreNetworkAndNotify()
+    }
+
+    private fun restoreNetworkAndNotify() {
+        // Restore original network mode
+        val prefs = getSharedPreferences(MainActivity.PREF_NAME, MODE_PRIVATE)
+        val savedMode = prefs.getInt(MainActivity.KEY_ORIGINAL_MODE, MainActivity.NETWORK_MODE_AUTO)
+        prefs.edit()
+            .putBoolean(MainActivity.KEY_IS_LTE_ACTIVE, false)
+            .apply()
+
+        try {
+            Settings.Global.putInt(contentResolver, "preferred_network_mode", savedMode)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+
+        // Notify UI
+        val finishIntent = Intent(MainActivity.ACTION_TIMER_FINISHED).apply {
+            setPackage(packageName)
+        }
+        sendBroadcast(finishIntent)
+
+        // Show final notification
+        val notifManager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        val finalNotif = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("LTE Timer")
+            .setContentText("⏰ Timer tugadi! Avtomatik rejimga qaytildi.")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .build()
+        notifManager.notify(2, finalNotif)
+
+        stopSelf()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "LTE Timer",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "LTE Only timer bildirisnomasi"
+                setShowBadge(false)
+            }
+            val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(text: String, millisRemaining: Long = totalMillis): Notification {
+        val stopIntent = Intent(this, TimerService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPendingIntent = PendingIntent.getService(
+            this, 0, stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val openIntent = Intent(this, MainActivity::class.java)
+        val openPendingIntent = PendingIntent.getActivity(
+            this, 0, openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
+            .setContentTitle("📶 LTE ONLY faol")
+            .setContentText(text)
+            .setOngoing(true)
+            .setContentIntent(openPendingIntent)
+            .addAction(android.R.drawable.ic_delete, "Bekor qilish", stopPendingIntent)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setUsesChronometer(false)
+            .build()
+    }
+
+    private fun updateNotification(text: String, millisRemaining: Long) {
+        val manager = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        manager.notify(NOTIFICATION_ID, buildNotification(text, millisRemaining))
+    }
+
+    private fun formatTime(totalSeconds: Long): String {
+        val hours = totalSeconds / 3600
+        val minutes = (totalSeconds % 3600) / 60
+        val seconds = totalSeconds % 60
+        return if (hours > 0) {
+            String.format("%02d:%02d:%02d", hours, minutes, seconds)
+        } else {
+            String.format("%02d:%02d", minutes, seconds)
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        countDownTimer?.cancel()
+        super.onDestroy()
+    }
+}

@@ -1,0 +1,248 @@
+package com.ltetimer.app
+
+import android.app.AlertDialog
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.widget.*
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+
+class MainActivity : AppCompatActivity() {
+
+    companion object {
+        // Network mode constants
+        const val NETWORK_MODE_LTE_ONLY = 11
+        const val NETWORK_MODE_AUTO = 9       // LTE/WCDMA/GSM
+        const val NETWORK_MODE_AUTO_ALT = 38  // LTE/CDMA/EvDo/GSM/WCDMA (some devices)
+
+        const val PREF_NAME = "lte_timer_prefs"
+        const val KEY_ORIGINAL_MODE = "original_mode"
+        const val KEY_IS_LTE_ACTIVE = "is_lte_active"
+        const val ACTION_TIMER_FINISHED = "com.ltetimer.TIMER_FINISHED"
+        const val ACTION_TIMER_TICK = "com.ltetimer.TIMER_TICK"
+        const val EXTRA_REMAINING = "remaining_seconds"
+    }
+
+    private lateinit var switchLte: Switch
+    private lateinit var spinnerTimer: Spinner
+    private lateinit var btnApply: Button
+    private lateinit var tvStatus: TextView
+    private lateinit var tvCountdown: TextView
+    private lateinit var layoutTimer: LinearLayout
+
+    private val timerLabels = arrayOf(
+        "Timer yo'q",
+        "5 daqiqa",
+        "10 daqiqa",
+        "15 daqiqa",
+        "20 daqiqa",
+        "30 daqiqa",
+        "45 daqiqa",
+        "1 soat"
+    )
+    private val timerMinutes = intArrayOf(0, 5, 10, 15, 20, 30, 45, 60)
+
+    private val timerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            when (intent.action) {
+                ACTION_TIMER_FINISHED -> {
+                    updateUiAfterTimerFinished()
+                }
+                ACTION_TIMER_TICK -> {
+                    val remaining = intent.getLongExtra(EXTRA_REMAINING, 0)
+                    updateCountdown(remaining)
+                }
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+
+        switchLte = findViewById(R.id.switchLte)
+        spinnerTimer = findViewById(R.id.spinnerTimer)
+        btnApply = findViewById(R.id.btnApply)
+        tvStatus = findViewById(R.id.tvStatus)
+        tvCountdown = findViewById(R.id.tvCountdown)
+        layoutTimer = findViewById(R.id.layoutTimer)
+
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, timerLabels)
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        spinnerTimer.adapter = adapter
+        spinnerTimer.setSelection(5) // Default: 30 min
+
+        // Check if LTE is currently active
+        val prefs = getSharedPreferences(PREF_NAME, MODE_PRIVATE)
+        val isLteActive = prefs.getBoolean(KEY_IS_LTE_ACTIVE, false)
+        switchLte.isChecked = isLteActive
+
+        updateUiForLteState(isLteActive)
+
+        switchLte.setOnCheckedChangeListener { _, isChecked ->
+            layoutTimer.visibility = if (isChecked) android.view.View.VISIBLE else android.view.View.GONE
+        }
+
+        btnApply.setOnClickListener {
+            if (switchLte.isChecked) {
+                enableLteOnly()
+            } else {
+                disableLteOnly(true)
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val filter = IntentFilter().apply {
+            addAction(ACTION_TIMER_FINISHED)
+            addAction(ACTION_TIMER_TICK)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(timerReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(timerReceiver, filter)
+        }
+
+        // Sync state
+        val prefs = getSharedPreferences(PREF_NAME, MODE_PRIVATE)
+        val isLteActive = prefs.getBoolean(KEY_IS_LTE_ACTIVE, false)
+        switchLte.isChecked = isLteActive
+        updateUiForLteState(isLteActive)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        try { unregisterReceiver(timerReceiver) } catch (_: Exception) {}
+    }
+
+    private fun enableLteOnly() {
+        // Save current network mode
+        val currentMode = try {
+            Settings.Global.getInt(contentResolver, "preferred_network_mode", NETWORK_MODE_AUTO)
+        } catch (_: Exception) { NETWORK_MODE_AUTO }
+
+        val prefs = getSharedPreferences(PREF_NAME, MODE_PRIVATE)
+        val savedMode = if (currentMode == NETWORK_MODE_LTE_ONLY) NETWORK_MODE_AUTO else currentMode
+        prefs.edit()
+            .putInt(KEY_ORIGINAL_MODE, savedMode)
+            .putBoolean(KEY_IS_LTE_ACTIVE, true)
+            .apply()
+
+        val success = setNetworkMode(NETWORK_MODE_LTE_ONLY)
+
+        if (!success) {
+            showPermissionDialog()
+            return
+        }
+
+        val selectedMinutes = timerMinutes[spinnerTimer.selectedItemPosition]
+
+        if (selectedMinutes > 0) {
+            val serviceIntent = Intent(this, TimerService::class.java).apply {
+                putExtra("minutes", selectedMinutes)
+            }
+            ContextCompat.startForegroundService(this, serviceIntent)
+            tvStatus.text = "✅ LTE ONLY yoqildi"
+            tvCountdown.text = "⏱ ${formatTime(selectedMinutes * 60L)}dan so'ng o'chadi"
+            tvCountdown.visibility = android.view.View.VISIBLE
+        } else {
+            tvStatus.text = "✅ LTE ONLY yoqildi (Timer yo'q)"
+            tvCountdown.visibility = android.view.View.GONE
+        }
+
+        updateStatusColor(true)
+    }
+
+    private fun disableLteOnly(userAction: Boolean) {
+        stopService(Intent(this, TimerService::class.java))
+
+        val prefs = getSharedPreferences(PREF_NAME, MODE_PRIVATE)
+        val originalMode = prefs.getInt(KEY_ORIGINAL_MODE, NETWORK_MODE_AUTO)
+        prefs.edit().putBoolean(KEY_IS_LTE_ACTIVE, false).apply()
+
+        setNetworkMode(originalMode)
+
+        switchLte.isChecked = false
+        tvStatus.text = if (userAction) "🔄 Avtomatik rejimga qaytildi" else "⏰ Timer tugadi — Avtomatik rejimga qaytildi"
+        tvCountdown.visibility = android.view.View.GONE
+        layoutTimer.visibility = android.view.View.GONE
+        updateStatusColor(false)
+    }
+
+    private fun updateUiAfterTimerFinished() {
+        val prefs = getSharedPreferences(PREF_NAME, MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_IS_LTE_ACTIVE, false).apply()
+        switchLte.isChecked = false
+        tvStatus.text = "⏰ Timer tugadi — Avtomatik rejimga qaytildi"
+        tvCountdown.visibility = android.view.View.GONE
+        layoutTimer.visibility = android.view.View.GONE
+        updateStatusColor(false)
+    }
+
+    private fun updateCountdown(remainingSeconds: Long) {
+        tvCountdown.visibility = android.view.View.VISIBLE
+        tvCountdown.text = "⏱ ${formatTime(remainingSeconds)}dan so'ng o'chadi"
+    }
+
+    private fun updateUiForLteState(isActive: Boolean) {
+        layoutTimer.visibility = if (isActive) android.view.View.VISIBLE else android.view.View.GONE
+        if (isActive) {
+            tvStatus.text = "✅ LTE ONLY faol"
+        } else {
+            tvStatus.text = "💤 Avtomatik rejim"
+        }
+        updateStatusColor(isActive)
+    }
+
+    private fun updateStatusColor(isLteActive: Boolean) {
+        val color = if (isLteActive) {
+            ContextCompat.getColor(this, R.color.status_active)
+        } else {
+            ContextCompat.getColor(this, R.color.status_inactive)
+        }
+        tvStatus.setTextColor(color)
+    }
+
+    private fun setNetworkMode(mode: Int): Boolean {
+        return try {
+            Settings.Global.putInt(contentResolver, "preferred_network_mode", mode)
+            true
+        } catch (e: SecurityException) {
+            e.printStackTrace()
+            false
+        }
+    }
+
+    private fun formatTime(totalSeconds: Long): String {
+        val hours = totalSeconds / 3600
+        val minutes = (totalSeconds % 3600) / 60
+        val seconds = totalSeconds % 60
+        return if (hours > 0) {
+            String.format("%02d:%02d:%02d", hours, minutes, seconds)
+        } else {
+            String.format("%02d:%02d", minutes, seconds)
+        }
+    }
+
+    private fun showPermissionDialog() {
+        AlertDialog.Builder(this)
+            .setTitle("⚠️ Ruxsat kerak!")
+            .setMessage(
+                "Bu ilova ishlashi uchun bir martalik ADB buyrug'i kerak:\n\n" +
+                "1. Kompyuteringizga ADB o'rnating\n" +
+                "2. Telefonni USB orqali ulang\n" +
+                "3. Quyidagi buyruqni bajaring:\n\n" +
+                "adb shell pm grant com.ltetimer.app android.permission.WRITE_SECURE_SETTINGS\n\n" +
+                "Shundan so'ng ilova to'liq ishlaydi."
+            )
+            .setPositiveButton("Tushundim") { _, _ -> }
+            .setCancelable(true)
+            .show()
+    }
+}
